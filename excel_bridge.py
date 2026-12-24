@@ -27,6 +27,7 @@ import hashlib
 import hmac
 import json
 import os
+import tempfile
 import re
 import secrets
 import sys
@@ -284,6 +285,26 @@ def list_saved_projects():
     return out
 
 
+def _replace_json(path, data):
+    """Keep the last good file if serialization, flushing or replacement fails."""
+    folder = os.path.dirname(os.path.abspath(path))
+    os.makedirs(folder, exist_ok=True)
+    out = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=folder,
+                                      suffix=".tmp", delete=False)
+    tmp = out.name
+    try:
+        with out:
+            json.dump(data, out, indent=2, allow_nan=False)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, path)
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+
+
 def write_saved_project(data):
     """Create or overwrite one saved projection. Returns (ok, error_message)."""
     if not isinstance(data, dict) or not data.get("id") or not data.get("name"):
@@ -311,11 +332,9 @@ def write_saved_project(data):
     path = _project_path(data["id"])
     if path is None:
         return False, "Invalid project id."
-    os.makedirs(SAVES_DIR, exist_ok=True)
     try:
-        with open(path, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=2)
-    except OSError as exc:
+        _replace_json(path, data)
+    except (OSError, ValueError, TypeError) as exc:
         return False, f"Could not write project file: {exc}"
     return True, None
 
@@ -499,7 +518,7 @@ def _num_or_none(v):
 
 def _clean_portfolio_position(raw):
     """Validates one position from the client payload; returns a clean dict,
-    or None to drop it rather than fail the whole request."""
+    or None to reject the update."""
     if not isinstance(raw, dict):
         return None
     kind = raw.get("kind")
@@ -557,13 +576,15 @@ def get_portfolio():
 
 
 def set_portfolio(positions):
-    """Validates and caps the position list, then saves it. Returns (ok, positions_or_error)."""
+    """Reject partial saves before either storage backend sees the data."""
+    if not isinstance(positions, list) or len(positions) > PORTFOLIO_MAX:
+        return False, f"Expected a list of at most {PORTFOLIO_MAX} positions."
     clean = []
-    for raw in (positions if isinstance(positions, list) else []):
+    for raw in positions:
         p = _clean_portfolio_position(raw)
-        if p:
-            clean.append(p)
-    clean = clean[:PORTFOLIO_MAX]
+        if p is None:
+            return False, "Invalid portfolio position."
+        clean.append(p)
 
     if USE_PG:
         try:
@@ -580,10 +601,9 @@ def set_portfolio(positions):
             return False, f"Could not save to database: {exc}"
 
     try:
-        with open(PORTFOLIO_FILE, "w", encoding="utf-8") as fh:
-            json.dump({"positions": clean, "updatedAt": int(time.time() * 1000)}, fh, indent=2)
+        _replace_json(PORTFOLIO_FILE, {"positions": clean, "updatedAt": int(time.time() * 1000)})
         return True, clean
-    except OSError as exc:
+    except (OSError, ValueError, TypeError) as exc:
         return False, f"Could not write portfolio file: {exc}"
 
 
