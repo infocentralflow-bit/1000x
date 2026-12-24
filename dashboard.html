@@ -2549,6 +2549,9 @@ footer.legal code {
   </div>
 </div>
 
+<div id="saveStatus" hidden role="status" style="position:fixed;bottom:16px;left:12px;max-width:90vw;z-index:99999;padding:10px 14px;border:1px solid #cba35e;background:#191919;color:#fff;border-radius:8px">
+  <span id="saveMessage"></span> <button type="button" id="retrySave" hidden>Retry</button>
+</div>
 <div id="toast" class="toast-flash" role="status" aria-live="polite"></div>
 
 <script>
@@ -3075,12 +3078,17 @@ const ACTIVE_KEY = "projectionModel.activeProjectId.v1";
 let currentProjectId = null;
 let savedSnapshot = null;   // stateJSON() at last load/save, for the dirty check
 
+let draftFailed = false;
 function persist() {
   try {
     localStorage.setItem(STORE_KEY, JSON.stringify({
       company, assumptions, zones, locked, dataSource, netWorth: nw, netWorthLog: nwLog, savedAt: Date.now(),
     }));
-  } catch { /* private mode / quota — non-fatal */ }
+    draftFailed = false;
+  } catch {
+    if (!draftFailed) flashToast("Draft not saved. Check browser storage.", true);
+    draftFailed = true;
+  }
   updateDirtyUI();
 }
 
@@ -3166,13 +3174,35 @@ function resetAll() {
 }
 
 /* ── Named projections: Save / Save As / Open / Rename / Duplicate / Delete ── */
+// Only mark a projection clean after a successful local commit. Never
+// replace an unreadable project collection with an apparently empty one.
+let projectsUnreadable = false;
 function loadProjects() {
-  try { return JSON.parse(localStorage.getItem(PROJECTS_KEY) || "{}") || {}; }
-  catch { return {}; }
+  try {
+    const raw = localStorage.getItem(PROJECTS_KEY);
+    const map = raw === null ? {} : JSON.parse(raw);
+    if (!map || typeof map !== "object" || Array.isArray(map) ||
+        Object.values(map).some(p => !p || typeof p !== "object" || Array.isArray(p)))
+      throw new Error("Invalid project collection");
+    projectsUnreadable = false;
+    return map;
+  } catch {
+    projectsUnreadable = true;
+    flashToast("Cannot read saved projections. Storage left untouched.", true);
+    return {};
+  }
 }
 function saveProjectsMap(map) {
-  try { localStorage.setItem(PROJECTS_KEY, JSON.stringify(map)); } catch { /* quota */ }
+  try {
+    if (projectsUnreadable) throw new Error("Unreadable collection");
+    localStorage.setItem(PROJECTS_KEY, JSON.stringify(map));
+    return true;
+  } catch {
+    flashToast("Projections not saved. Check browser storage and try again.", true);
+    return false;
+  }
 }
+
 function genId() {
   return "p_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 }
@@ -3212,27 +3242,65 @@ function setActiveProject(id) {
   updateProjectNameUI();
 }
 
-/* ── Cross-device sync via the bridge ──────────────────────────────────────
-   The bridge (when running) writes each project as a JSON file inside this
-   app's own folder — which lives in OneDrive, so OneDrive itself carries a
-   saved projection to any other machine signed into the same account. No
-   accounts, no server of our own: just files something else already syncs.
-   All calls here are fire-and-forget — localStorage is always the source of
-   truth for what's on screen right now; the bridge is a mirror, and being
-   briefly unreachable never blocks a save. */
+// Serialize writes per resource so a slow response cannot acknowledge a
+// later edit. Failed requests remain available for explicit retry this session.
+const pendingWrites = new Map();
+function showSyncStatus() {
+  const box = document.getElementById("saveStatus");
+  const failed = [...pendingWrites.values()].filter(w => w.failed);
+  box.hidden = !pendingWrites.size;
+  document.getElementById("retrySave").hidden = !failed.length;
+  document.getElementById("saveMessage").textContent = failed.length
+    ? "Local only. Server did not confirm " + failed.length + " change(s). Retry before leaving."
+    : "Saved locally. Waiting for server confirmation…";
+}
+function queueWrite(key, path, payload) {
+  const write = { path, body: JSON.stringify(payload), failed: false };
+  const previous = pendingWrites.get(key);
+  pendingWrites.set(key, write);
+  showSyncStatus();
+  write.done = Promise.resolve(previous?.done).then(async () => {
+    if (pendingWrites.get(key) !== write) return;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    try {
+      if (!bridgeUp && !(await probeBridge())) throw new Error("Offline");
+      const res = await fetch(BRIDGE + path, {
+        method: write.body === undefined ? "DELETE" : "POST",
+        headers: { "Content-Type": "application/json" },
+        body: write.body, signal: controller.signal,
+      });
+      if (!res.ok) throw new Error("Save rejected");
+      const ack = await res.json();
+      if (key === "portfolio") {
+        if (!Array.isArray(ack.positions) || ack.positions.length !== payload.positions.length ||
+            !ack.updatedAt) throw new Error("Incomplete portfolio");
+      } else if (ack.ok !== true) throw new Error("Unconfirmed save");
+      if (pendingWrites.get(key) !== write) return;
+      pendingWrites.delete(key);
+      if (!pendingWrites.size) flashToast("Server confirmed changes.");
+    } catch {
+      write.failed = true;
+    } finally {
+      clearTimeout(timer);
+      showSyncStatus();
+    }
+  });
+  return write.done;
+}
+function retryWrites() {
+  for (const [key, w] of [...pendingWrites]) {
+    if (w.failed) queueWrite(key, w.path, w.body === undefined ? undefined : JSON.parse(w.body));
+  }
+}
+document.getElementById("retrySave").addEventListener("click", retryWrites);
 function syncProjectToBridge(project) {
-  if (!bridgeUp) return;
-  fetch(BRIDGE + "/api/projects", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(project),
-  }).catch(() => { /* offline/bridge down — localStorage already has it */ });
+  return queueWrite(project.id, "/api/projects", project);
 }
 function syncDeleteToBridge(id) {
-  if (!bridgeUp) return;
-  fetch(BRIDGE + "/api/projects/" + encodeURIComponent(id), { method: "DELETE" })
-    .catch(() => {});
+  return queueWrite(id, "/api/projects/" + encodeURIComponent(id));
 }
+
 async function syncFromBridge() {
   if (!bridgeUp) return;
   try {
@@ -3240,8 +3308,10 @@ async function syncFromBridge() {
     if (!res.ok) return;
     const remote = await res.json();
     const local = loadProjects();
+    if (projectsUnreadable) return;
     let changed = false;
     for (const [id, rp] of Object.entries(remote)) {
+      if (pendingWrites.has(id)) continue;
       const lp = local[id];
       // Newer-wins by timestamp; a project only the other machine has is
       // just added. A locally-newer edit is never overwritten by a stale
@@ -3252,7 +3322,7 @@ async function syncFromBridge() {
       }
     }
     if (changed) {
-      saveProjectsMap(local);
+      if (!saveProjectsMap(local)) return;
       if (document.getElementById("openModal").classList.contains("open")) renderProjectList();
       if (currentProjectId && local[currentProjectId]) updateProjectNameUI();
     }
@@ -3270,7 +3340,7 @@ function saveAsNew(name) {
     notion: { ...notionState }, notionNotes: notionNotesText,
     createdAt: now, updatedAt: now,
   };
-  saveProjectsMap(map);
+  if (!saveProjectsMap(map)) return false;
   syncProjectToBridge(map[id]);
   setActiveProject(id);
   markClean();
@@ -3281,7 +3351,10 @@ function saveOverActive() {
   if (!currentProjectId) return false;
   const map = loadProjects();
   const existing = map[currentProjectId];
-  if (!existing) return false;
+  if (!existing) {
+    if (!projectsUnreadable) openSaveAsModal();
+    return false;
+  }
   map[currentProjectId] = {
     ...existing, ticker: company.ticker,
     company: { ...company }, assumptions: cloneAssumptions(), zones: cloneZones(), locked,
@@ -3289,7 +3362,7 @@ function saveOverActive() {
     notion: { ...notionState }, notionNotes: notionNotesText,
     updatedAt: Date.now(),
   };
-  saveProjectsMap(map);
+  if (!saveProjectsMap(map)) return false;
   syncProjectToBridge(map[currentProjectId]);
   markClean();
   return true;
@@ -3380,9 +3453,10 @@ function renameProject(id, name) {
   if (!map[id]) return;
   map[id].name = name.trim() || map[id].name;
   map[id].updatedAt = Date.now();
-  saveProjectsMap(map);
+  if (!saveProjectsMap(map)) return false;
   syncProjectToBridge(map[id]);
   if (id === currentProjectId) updateProjectNameUI();
+  return true;
 }
 
 function duplicateProject(id) {
@@ -3392,7 +3466,7 @@ function duplicateProject(id) {
   const newId = genId();
   const now = Date.now();
   map[newId] = { ...src, id: newId, name: src.name + " (copy)", createdAt: now, updatedAt: now };
-  saveProjectsMap(map);
+  if (!saveProjectsMap(map)) return false;
   syncProjectToBridge(map[newId]);
   return newId;
 }
@@ -3400,9 +3474,10 @@ function duplicateProject(id) {
 function deleteProject(id) {
   const map = loadProjects();
   delete map[id];
-  saveProjectsMap(map);
+  if (!saveProjectsMap(map)) return false;
   syncDeleteToBridge(id);
   if (id === currentProjectId) setActiveProject(null);
+  return true;
 }
 
 function relTime(ts) {
@@ -3465,7 +3540,8 @@ function persistNotionToActiveProject() {
   if (!p) return;
   p.notion = { ...notionState };
   p.notionNotes = notionNotesText;
-  saveProjectsMap(map);
+  p.updatedAt = Date.now();
+  if (!saveProjectsMap(map)) return false;
   syncProjectToBridge(p);
 }
 
@@ -3566,7 +3642,7 @@ async function notionSync() {
     if (!res.ok || j.error) throw new Error(j.error || ("HTTP " + res.status));
     notionState = notionNormalizeState(j.notion);
     notionLastError = null;
-    persistNotionToActiveProject();
+    if (persistNotionToActiveProject() === false) return;
     flashToast("Synced to Notion.");
     pulseSuccess(document.getElementById("btnNotionSync"));
   } catch (e) {
@@ -3583,8 +3659,8 @@ async function notionSync() {
    you have to remember to press. */
 function onNotionNotesInput() {
   notionNotesText = document.getElementById("notionNotes").value;
-  persistNotionToActiveProject();
   clearTimeout(notionNotesTimer);
+  if (persistNotionToActiveProject() === false) return;
   if (!notionState.pageId) return;   // nothing to sync to until the first full sync creates the page
   const statusEl = document.getElementById("notionSyncStatus");
   statusEl.textContent = "Typing…";
@@ -3617,7 +3693,10 @@ async function notionPushNotes() {
     // exist next time.
     notionState.notesBlockIds = Array.isArray(j.notesBlockIds) ? j.notesBlockIds : notionState.notesBlockIds;
     notionLastError = null;
-    persistNotionToActiveProject();
+    if (persistNotionToActiveProject() === false) {
+      statusEl.textContent = "Notes sent to Notion. Local save failed.";
+      return;
+    }
     statusEl.textContent = "Notes saved to Notion just now.";
     statusEl.className = "notion-status ok";
   } catch (e) {
@@ -3762,7 +3841,9 @@ async function selectNotionDatabase(id, name) {
 }
 
 function exportAllProjects() {
-  const payload = { app: "projection-model", exportedAt: Date.now(), projects: loadProjects() };
+  const projects = loadProjects();
+  if (projectsUnreadable) return;
+  const payload = { app: "projection-model", exportedAt: Date.now(), projects };
   const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
@@ -3793,7 +3874,7 @@ function importProjectsFromFile(file) {
         map[id] = { ...p, id, name, createdAt: p.createdAt || Date.now(), updatedAt: Date.now() };
         count++;
       }
-      saveProjectsMap(map);
+      if (!saveProjectsMap(map)) return false;
       renderProjectList();
       flashToast(count ? `Imported ${count} projection${count === 1 ? "" : "s"}.` : "Nothing to import.");
     } catch (e) {
@@ -3924,7 +4005,7 @@ function importPortfolioCsv(file) {
     try {
       const positions = parseWealthsimpleCsv(String(reader.result));
       portfolioPositions = positions;
-      savePortfolio();
+      if (!savePortfolio()) return false;
       renderPortfolio();
       flashToast("Imported " + positions.length + " position" + (positions.length === 1 ? "" : "s") + " from Wealthsimple.");
       pulseSuccess(document.getElementById("btnPortfolioCsvImport"));
@@ -7322,15 +7403,15 @@ function confirmSaveModal() {
   const name = saveNameInput.value.trim();
   if (!name) { saveNameInput.focus(); return; }
   if (saveModalMode === "saveAs") {
-    saveAsNew(name);
+    if (!saveAsNew(name)) return;
     updateProjectNameUI();
     updateNotionUI();   // currentProjectId just went from null to real — Sync/notes were disabled until now
-    flashToast(`Saved as "${name}".`);
+    flashToast(`Saved "${name}" locally.`);
     pulseSuccess(document.getElementById("btnSave"));
   } else {
-    renameProject(renameTargetId, name);
+    if (!renameProject(renameTargetId, name)) return;
     renderProjectList();
-    flashToast(`Renamed to "${name}".`);
+    flashToast(`Renamed locally to "${name}".`);
   }
   closeModalEl(saveModal);
 }
@@ -7388,17 +7469,17 @@ document.getElementById("projectList").addEventListener("click", (ev) => {
       openRenameModal(id, p.name);
       break;
     case "duplicate": {
-      const newId = duplicateProject(id);
+      if (!duplicateProject(id)) return;
       renderProjectList();
-      flashToast(`Duplicated as "${p.name} (copy)".`);
+      flashToast(`Duplicated locally as "${p.name} (copy)".`);
       break;
     }
     case "delete":
       if (confirm(`Delete "${p.name}"? This can't be undone.`)) {
-        deleteProject(id);
+        if (!deleteProject(id)) return;
         renderProjectList();
         updateProjectNameUI();
-        flashToast(`Deleted "${p.name}".`);
+        flashToast(`Deleted locally: "${p.name}".`);
       }
       break;
   }
@@ -7429,9 +7510,10 @@ document.getElementById("notionNotes").addEventListener("input", onNotionNotesIn
 
 /* ── Save / rename entry points ────────────────────────────────────────── */
 document.getElementById("btnSave").addEventListener("click", () => {
-  if (currentProjectId && saveOverActive()) {
+  if (currentProjectId) {
+    if (!saveOverActive()) return;
     updateProjectNameUI();
-    flashToast("Saved.");
+    flashToast("Saved locally.");
     pulseSuccess(document.getElementById("btnSave"));
   } else {
     openSaveAsModal();
@@ -7456,7 +7538,7 @@ document.addEventListener("keydown", (e) => {
   }
 });
 window.addEventListener("beforeunload", (e) => {
-  if (!isDirty()) return;
+  if (!isDirty() && !draftFailed && !pendingWrites.size) return;
   e.preventDefault();
   e.returnValue = "";
 });
@@ -7681,54 +7763,55 @@ const HOME_SNAPSHOT_KEY = "projectionModel.homeSnapshot.v1";
 
 let portfolioPositions = [];
 
+let portfolioUpdatedAt = 0;
+let portfolioUnreadable = false;
+let committedPositions = "[]";
+
 function loadPortfolio() {
   try {
-    const saved = localStorage.getItem(PORTFOLIO_KEY);
-    portfolioPositions = saved ? JSON.parse(saved) : [];
-  } catch { portfolioPositions = []; }
-  // Migrate legacy {ticker, shares} records (pre-CSV-import) to the richer shape.
-  let migrated = false;
-  portfolioPositions = portfolioPositions.map(p => {
-    if (p.kind) {
-      if (!("companyName" in p) || !("avgCost" in p)) {
-        migrated = true;
-        return { ...p, companyName: p.companyName ?? null, avgCost: p.avgCost ?? null };
-      }
-      return p;
-    }
-    migrated = true;
-    return {
-      id: genId(), kind: "live", ticker: p.ticker, shares: p.shares, exchange: "",
-      displayLabel: p.ticker, companyName: null, avgCost: null,
-      staticPrice: null, staticValue: null, staticCurrency: null,
-      source: "manual",
-    };
-  });
-  if (migrated) savePortfolio();
-}
-
-function savePortfolio() {
-  const updatedAt = Date.now();
-  try {
-    localStorage.setItem(PORTFOLIO_KEY, JSON.stringify(portfolioPositions));
-    localStorage.setItem(PORTFOLIO_UPDATED_KEY, String(updatedAt));
+    const raw = localStorage.getItem(PORTFOLIO_KEY);
+    const saved = raw === null ? [] : JSON.parse(raw);
+    // Older installs stored the timestamp in a second key.
+    const legacy = Array.isArray(saved);
+    const positions = legacy ? saved : saved.positions;
+    if (!Array.isArray(positions) || positions.some(p => !p || typeof p !== "object"))
+      throw new Error("Invalid portfolio");
+    portfolioUpdatedAt = Number(legacy ? localStorage.getItem(PORTFOLIO_UPDATED_KEY) : saved.updatedAt) || 0;
+    portfolioPositions = positions;
+    portfolioUnreadable = false;
   } catch {
-    flashToast("Couldn't save your portfolio locally — check storage settings.", true);
+    portfolioUnreadable = true;
+    flashToast("Cannot read your portfolio. Storage left untouched.", true);
+    return;
   }
-  syncPortfolioToBridge(portfolioPositions, updatedAt);
+  // Upgrade old rows in memory without pushing stale data on startup.
+  portfolioPositions = portfolioPositions.map(p => p.kind
+    ? { ...p, companyName: p.companyName ?? null, avgCost: p.avgCost ?? null }
+    : { id: genId(), kind: "live", ticker: p.ticker, shares: p.shares, exchange: "",
+        displayLabel: p.ticker, companyName: null, avgCost: null,
+        staticPrice: null, staticValue: null, staticCurrency: null, source: "manual" });
+  committedPositions = JSON.stringify(portfolioPositions);
 }
 
-/* Fire-and-forget, mirroring syncProjectToBridge() — localStorage (above)
-   is always the source of truth for what's on screen right now; this is
-   just a background mirror so another device can pick the list up too. */
-function syncPortfolioToBridge(positions, updatedAt) {
-  if (!bridgeUp) return;
-  fetch(BRIDGE + "/api/portfolio", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ positions, updatedAt }),
-  }).catch(() => { /* offline/bridge down — localStorage already has it */ });
+function savePortfolio(remote = null) {
+  const positions = remote ? remote.positions : portfolioPositions;
+  const updatedAt = remote ? remote.updatedAt : Date.now();
+  try {
+    if (portfolioUnreadable) throw new Error("Unreadable portfolio");
+    // A single storage operation commits both the holdings and their revision.
+    localStorage.setItem(PORTFOLIO_KEY, JSON.stringify({ positions, updatedAt }));
+  } catch {
+    portfolioPositions = JSON.parse(committedPositions);
+    flashToast("Portfolio not saved. Check browser storage and try again.", true);
+    return false;
+  }
+  portfolioPositions = positions;
+  portfolioUpdatedAt = updatedAt;
+  committedPositions = JSON.stringify(positions);
+  if (!remote) queueWrite("portfolio", "/api/portfolio", { positions: JSON.parse(committedPositions), updatedAt });
+  return true;
 }
+
 
 /* ── Portfolio display currency ────────────────────────────────────────────
    Positions can be a genuine mix of currencies (USD live rows, CAD static
@@ -7797,7 +7880,7 @@ async function addPosition(ticker, shares, avgCost) {
     companyName: null, avgCost,
     staticPrice: null, staticValue: null, staticCurrency: null, source: "manual",
   });
-  savePortfolio();
+  if (!savePortfolio()) return false;
   renderPortfolio();
   return true;
 }
@@ -8846,12 +8929,8 @@ if (!bootedFromProject) {
       const res = await fetch(BRIDGE + "/api/portfolio");
       if (res.ok) {
         const j = await res.json();
-        const localUpdatedAt = +(localStorage.getItem(PORTFOLIO_UPDATED_KEY) || 0);
-        if (Array.isArray(j.positions) && (j.updatedAt || 0) > localUpdatedAt) {
-          portfolioPositions = j.positions;
-          savePortfolio();
-          renderPortfolio();
-        }
+        if (!pendingWrites.has("portfolio") && Array.isArray(j.positions) &&
+            (j.updatedAt || 0) > portfolioUpdatedAt && savePortfolio(j)) renderPortfolio();
       }
     } catch { /* non-fatal — localStorage already has what's local */ }
   }
@@ -8916,7 +8995,7 @@ document.getElementById("btnPortfolioAddConfirm").addEventListener("click", asyn
     if (pos) {
       pos.shares = Math.max(0, parseFloat(shares) || 0);
       pos.avgCost = avgCost === "" ? null : Math.max(0, parseFloat(avgCost) || 0);
-      savePortfolio();
+      if (!savePortfolio()) return false;
       renderPortfolio();
       closeModalEl(document.getElementById("portfolioAddModal"));
       flashToast("Updated " + ticker);
